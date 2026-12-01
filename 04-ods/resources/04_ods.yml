@@ -1,0 +1,29 @@
+# Recursos do artigo 04 (ODS): o pipeline que mantém o estado atual dos sistemas operacionais da Viação e da Cargas a
+# partir da Bronze construída no artigo 01.
+#
+# Ordem de execução (depois do 00_setup e do 01_bronze):
+#
+#   databricks bundle run 04_ods -p <seu-perfil>
+#
+# Depois de cada avancar_tempo, rode 01_bronze e, em seguida, este pipeline: cada camada só enxerga o que a anterior já
+# processou. Os pipelines dos artigos 02 e 03 não são pré-requisito: o ODS lê a Bronze, em paralelo à 3FN, e não as
+# tabelas da 3FN.
+
+resources:
+  pipelines:
+    # Pipeline 04_ods: o ODS em silver_<amb>.ods, uma tabela por entidade de cada sistema de origem, com o estado atual
+    # aplicado pelo AUTO CDC (SCD1). Um notebook SQL por sistema, em 04-ods/src/.
+    04_ods:
+      name: 04_ods
+      catalog: silver_${var.ambiente}
+      schema: ods
+      serverless: true
+      configuration:
+        catalogo_bronze: bronze_${var.ambiente}
+      libraries:
+        - notebook:
+            path: ../src/embarque.sql
+        - notebook:
+            path: ../src/passagemhub.sql
+        - notebook:
+            path: ../src/rotacerta.sql
