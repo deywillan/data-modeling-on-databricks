@@ -3,351 +3,241 @@
 -- MAGIC # Consultas de verificação do artigo 04 (ODS)
 -- MAGIC
 -- MAGIC Rode depois do pipeline `04_ods`. Este notebook **não** faz parte do pipeline: ele só consulta as tabelas que o
--- MAGIC pipeline criou, a Bronze, o gabarito e o relógio da série. Os nomes usam o target `dev` (`bronze_dev`,
--- MAGIC `silver_dev`); no target `prod`, troque o sufixo por `_prd`.
+-- MAGIC pipeline criou e a Bronze (e, na seção 3, a 3FN do artigo 03, se você a construiu). Os nomes usam o target `dev`
+-- MAGIC (`bronze_dev`, `silver_dev`); no target `prod`, troque o sufixo por `_prd`.
 -- MAGIC
--- MAGIC As contagens mudam a cada `avancar_tempo`.
+-- MAGIC As contagens mudam a cada `avancar_tempo` e, durante o job `tempo_real`, a cada execução da Bronze e do ODS.
 -- MAGIC
 -- MAGIC Seções:
 -- MAGIC 1. Uma linha por registro: ODS × Bronze
--- MAGIC 2. Volátil: o estorno some, o cancelamento fica
--- MAGIC 3. Uma passagem remarcada na Bronze, no ODS e na 3FN
--- MAGIC 4. O *PassagemHub*: o evento mais recente de cada pedido
--- MAGIC 5. O ODS mostra o que a fonte mostra (defeitos preservados)
--- MAGIC 6. O evento atrasado do *RotaCerta*: `seq` × `ts_operacao`
--- MAGIC 7. A consulta do atendimento
+-- MAGIC 2. Como está na fonte: a linha do ODS é a última versão da Bronze
+-- MAGIC 3. Volátil, como a fonte: o pagamento substitui a emissão, o cancelamento fica marcado
+-- MAGIC 4. O consumo operacional: a posição da tesouraria
+-- MAGIC 5. Micro-batches: o que chegou e o que cada execução mudou
 
 -- COMMAND ----------
 
 -- MAGIC %md
 -- MAGIC ## 1. Uma linha por registro
 -- MAGIC
--- MAGIC A Bronze tem uma linha por operação (ou por evento); o ODS, uma por chave. As chaves distintas da Bronze menos as
--- MAGIC excluídas (`op = 'D'`) têm de bater com as linhas do ODS.
+-- MAGIC A Bronze tem uma linha por versão; o ODS, uma por chave. Como a fonte, o ODS não apaga: a exclusão lógica é mais
+-- MAGIC uma versão, com `excluido = true`, e a chave continua no ODS. As chaves da Bronze têm de bater com as linhas do
+-- MAGIC ODS, e as exclusões da Bronze, com as linhas marcadas no ODS.
 
 -- COMMAND ----------
 
-WITH bronze AS (
-  SELECT 'embarque_clientes' AS tabela, count(*) AS linhas_bronze,
-         count(DISTINCT payload:id_cliente::BIGINT) AS chaves,
-         count(DISTINCT CASE WHEN payload:op::STRING = 'D' THEN payload:id_cliente::BIGINT END) AS excluidas
-  FROM bronze_dev.embarque.clientes
+WITH ultimas AS (
+  SELECT 'colaboradores' AS tabela, count(*) AS linhas_bronze, count(DISTINCT matricula) AS chaves,
+         count_if(excluido) AS exclusoes
+  FROM bronze_dev.nucleo.colaboradores
   UNION ALL
-  SELECT 'embarque_tarifas', count(*), count(DISTINCT payload:id_tarifa::BIGINT),
-         count(DISTINCT CASE WHEN payload:op::STRING = 'D' THEN payload:id_tarifa::BIGINT END)
-  FROM bronze_dev.embarque.tarifas
+  SELECT 'fornecedores', count(*), count(DISTINCT codigo_fornecedor), count_if(excluido)
+  FROM bronze_dev.nucleo.fornecedores
   UNION ALL
-  SELECT 'embarque_passagens', count(*), count(DISTINCT payload:id_passagem::BIGINT),
-         count(DISTINCT CASE WHEN payload:op::STRING = 'D' THEN payload:id_passagem::BIGINT END)
-  FROM bronze_dev.embarque.passagens
+  SELECT 'titulos_pagar', count(*), count(DISTINCT id_titulo), count_if(excluido)
+  FROM bronze_dev.nucleo.titulos_pagar
   UNION ALL
-  SELECT 'passagemhub_pedidos', count(*), count(DISTINCT e.value:pedido.codigo::STRING), 0
-  FROM bronze_dev.passagemhub.eventos_venda, LATERAL variant_explode(payload:eventos) AS e
+  SELECT 'notas_fiscais', count(*), count(DISTINCT numero_nota), count_if(excluido)
+  FROM bronze_dev.nucleo.notas_fiscais
   UNION ALL
-  SELECT 'rotacerta_clientes', count(*), count(DISTINCT payload:id_cliente::BIGINT), 0
-  FROM bronze_dev.rotacerta.clientes
-  UNION ALL
-  SELECT 'rotacerta_caminhoes', count(*), count(DISTINCT payload:id_caminhao::BIGINT), 0
-  FROM bronze_dev.rotacerta.caminhoes
-  UNION ALL
-  SELECT 'rotacerta_fretes', count(*), count(DISTINCT payload:id_frete::BIGINT), 0
-  FROM bronze_dev.rotacerta.fretes
+  SELECT 'ativos', count(*), count(DISTINCT id_ativo), count_if(excluido)
+  FROM bronze_dev.nucleo.ativos
 ),
 ods AS (
-  SELECT 'embarque_clientes' AS tabela, count(*) AS linhas_ods FROM silver_dev.ods.embarque_clientes
-  UNION ALL SELECT 'embarque_tarifas', count(*) FROM silver_dev.ods.embarque_tarifas
-  UNION ALL SELECT 'embarque_passagens', count(*) FROM silver_dev.ods.embarque_passagens
-  UNION ALL SELECT 'passagemhub_pedidos', count(*) FROM silver_dev.ods.passagemhub_pedidos
-  UNION ALL SELECT 'rotacerta_clientes', count(*) FROM silver_dev.ods.rotacerta_clientes
-  UNION ALL SELECT 'rotacerta_caminhoes', count(*) FROM silver_dev.ods.rotacerta_caminhoes
-  UNION ALL SELECT 'rotacerta_fretes', count(*) FROM silver_dev.ods.rotacerta_fretes
+  SELECT 'colaboradores' AS tabela, count(*) AS linhas_ods, count_if(excluido) AS excluidos_no_ods
+  FROM silver_dev.ods_nucleo.colaboradores
+  UNION ALL SELECT 'fornecedores', count(*), count_if(excluido) FROM silver_dev.ods_nucleo.fornecedores
+  UNION ALL SELECT 'titulos_pagar', count(*), count_if(excluido) FROM silver_dev.ods_nucleo.titulos_pagar
+  UNION ALL SELECT 'notas_fiscais', count(*), count_if(excluido) FROM silver_dev.ods_nucleo.notas_fiscais
+  UNION ALL SELECT 'ativos', count(*), count_if(excluido) FROM silver_dev.ods_nucleo.ativos
 )
-SELECT b.tabela, b.linhas_bronze, b.chaves, b.excluidas, o.linhas_ods,
-       o.linhas_ods = b.chaves - b.excluidas AS confere
-FROM bronze b JOIN ods o USING (tabela)
-ORDER BY b.tabela;
+-- A exclusão é sempre a última versão da chave, então cada exclusão da Bronze é uma linha marcada no ODS.
+SELECT u.tabela, u.linhas_bronze, u.chaves, u.exclusoes, o.linhas_ods, o.excluidos_no_ods,
+       o.linhas_ods = u.chaves AND o.excluidos_no_ods = u.exclusoes AS confere
+FROM ultimas u JOIN ods o USING (tabela)
+ORDER BY u.tabela;
 
 -- COMMAND ----------
 
 -- MAGIC %md
--- MAGIC ## 2. Volátil: o estorno some, o cancelamento fica
+-- MAGIC ## 2. Como está na fonte
 -- MAGIC
--- MAGIC O estorno do *Embarque* (`op = 'D'`) exclui a passagem: ela está na Bronze e não está no ODS. O cancelamento é um
--- MAGIC `U` com `status = 'cancelada'`: a passagem continua no ODS, com o status novo.
-
--- COMMAND ----------
-
--- Passagens do Embarque por status atual
-SELECT status, count(*) AS passagens
-FROM silver_dev.ods.embarque_passagens
-GROUP BY status
-ORDER BY passagens DESC;
-
--- COMMAND ----------
-
--- Estornos: na Bronze e fora do ODS
-WITH estornadas AS (
-  SELECT DISTINCT payload:id_passagem::BIGINT AS id_passagem
-  FROM bronze_dev.embarque.passagens
-  WHERE payload:op::STRING = 'D'
-)
-SELECT
-  count(*)                    AS estornadas_na_bronze,
-  count(o.id_passagem)        AS estornadas_no_ods
-FROM estornadas e
-LEFT JOIN silver_dev.ods.embarque_passagens o USING (id_passagem);
-
--- COMMAND ----------
-
--- MAGIC %md
--- MAGIC ## 3. Uma passagem remarcada na Bronze, no ODS e na 3FN
+-- MAGIC O ODS não corrige nem transforma: cada linha dele é, coluna por coluna, a última versão que o *Núcleo* entregou.
+-- MAGIC A consulta compara as duas nos dois sentidos; as duas colunas de diferença têm de dar zero.
 -- MAGIC
--- MAGIC A mesma passagem nos três lugares: na Bronze, uma linha por operação; no ODS, uma linha com o estado atual, como o
--- MAGIC *Embarque* a mostra (`id_cliente` do sistema); na 3FN (artigo 03), uma linha ligada à `pessoa` integrada. A 3FN
--- MAGIC também guarda o estado atual da passagem (o histórico dela é do cadastro, em `pessoa_historico`), mas não apaga o
--- MAGIC estorno: marca `estornada = true`. Troque o `id_passagem` para ver outra.
+-- MAGIC Não há filtro de exclusão: o registro excluído está no ODS como está no ERP, com `excluido = true`. Parte das
+-- MAGIC versões de fornecedores chega da fonte com `excluido` nulo, e o ODS guarda o nulo, sem corrigir.
 
 -- COMMAND ----------
 
--- Uma passagem remarcada e depois utilizada (a primeira, pela ordem da chave)
-CREATE OR REPLACE TEMPORARY VIEW exemplo AS
-SELECT min(id_passagem) AS id_passagem
-FROM silver_dev.ods.embarque_passagens
-WHERE status = 'utilizada'
-  AND id_passagem IN (
-    SELECT payload:id_passagem::BIGINT FROM bronze_dev.embarque.passagens WHERE payload:status::STRING = 'remarcada'
-  );
-
--- COMMAND ----------
-
--- Na Bronze: uma linha por operação, com a reentrega duplicada, se houver
-SELECT payload:op::STRING AS op, payload:seq::BIGINT AS seq, payload:ts_operacao::TIMESTAMP AS ts_operacao,
-       payload:data_viagem::DATE AS data_viagem, payload:status::STRING AS status, _file_name
-FROM bronze_dev.embarque.passagens
-WHERE payload:id_passagem::BIGINT = (SELECT id_passagem FROM exemplo)
-ORDER BY ts_operacao, seq;
-
--- COMMAND ----------
-
--- No ODS: uma linha, o estado atual
-SELECT * FROM silver_dev.ods.embarque_passagens WHERE id_passagem = (SELECT id_passagem FROM exemplo);
-
--- COMMAND ----------
-
--- Na 3FN (artigo 03): a mesma passagem, ligada à pessoa integrada (pessoa_id) em vez do id_cliente do Embarque.
--- Rode o pipeline 03_3fn antes para ver esta linha.
-SELECT passagem_id, pessoa_id, linha_id, data_viagem, status, estornada
-FROM silver_dev.3fn.passagem
-WHERE passagem_id = (SELECT id_passagem FROM exemplo);
-
--- COMMAND ----------
-
--- Estorno: a 3FN mantém e marca; o ODS apaga
-SELECT
-  (SELECT count_if(estornada) FROM silver_dev.3fn.passagem)  AS estornadas_na_3fn,
-  (SELECT count(*) FROM silver_dev.ods.embarque_passagens o
-   WHERE o.id_passagem IN (SELECT passagem_id FROM silver_dev.3fn.passagem WHERE estornada)) AS estornadas_no_ods;
-
--- COMMAND ----------
-
--- MAGIC %md
--- MAGIC ## 4. O *PassagemHub*: o evento mais recente de cada pedido
--- MAGIC
--- MAGIC O pedido cancelado fica no ODS com `tipo = 'cancelamento'`; o remarcado, com `tipo = 'remarcacao'` e a data nova
--- MAGIC em `viagem.data`. O objeto `pagamento` só existe nos eventos a partir de 05/01/2026.
-
--- COMMAND ----------
-
-SELECT tipo, count(*) AS pedidos, count(pagamento) AS com_pagamento
-FROM silver_dev.ods.passagemhub_pedidos
-GROUP BY tipo
-ORDER BY pedidos DESC;
-
--- COMMAND ----------
-
--- Um pedido remarcado: os eventos na Bronze e a linha no ODS
-CREATE OR REPLACE TEMPORARY VIEW exemplo_pedido AS
-SELECT min(codigo_pedido) AS codigo_pedido
-FROM silver_dev.ods.passagemhub_pedidos
-WHERE tipo = 'remarcacao';
-
--- COMMAND ----------
-
-SELECT e.value:tipo::STRING AS tipo, e.value:ocorrido_em::TIMESTAMP AS ocorrido_em,
-       e.value:viagem.data::DATE AS data_viagem, _file_name
-FROM bronze_dev.passagemhub.eventos_venda, LATERAL variant_explode(payload:eventos) AS e
-WHERE e.value:pedido.codigo::STRING = (SELECT codigo_pedido FROM exemplo_pedido)
-ORDER BY ocorrido_em;
-
--- COMMAND ----------
-
-SELECT codigo_pedido, tipo, ocorrido_em, viagem.data AS data_viagem, comprador.cpf, pagamento
-FROM silver_dev.ods.passagemhub_pedidos
-WHERE codigo_pedido = (SELECT codigo_pedido FROM exemplo_pedido);
-
--- COMMAND ----------
-
--- MAGIC %md
--- MAGIC ## 5. O ODS mostra o que a fonte mostra
--- MAGIC
--- MAGIC O ODS não corrige nada. Os pedidos com CPF sem máscara, com os zeros à esquerda perdidos e com contato nulo
--- MAGIC chegam como a API os mandou. O gabarito diz quantos pedidos a fonte sujou.
-
--- COMMAND ----------
-
--- Formatos de CPF no ODS do PassagemHub
-SELECT
-  CASE
-    WHEN comprador.cpf RLIKE '^[0-9]{3}\\.[0-9]{3}\\.[0-9]{3}-[0-9]{2}$' THEN 'com máscara (padrão da fonte)'
-    WHEN comprador.cpf RLIKE '^[0-9]{11}$' THEN 'sem máscara, 11 dígitos'
-    ELSE 'sem máscara, zeros à esquerda perdidos'
-  END AS formato,
-  count(*) AS pedidos
-FROM silver_dev.ods.passagemhub_pedidos
-GROUP BY ALL
-ORDER BY pedidos DESC;
-
--- COMMAND ----------
-
--- Contato nulo no ODS × pedidos com o defeito no gabarito
-SELECT
-  (SELECT count(*) FROM silver_dev.ods.passagemhub_pedidos
-   WHERE comprador.contato.email IS NULL OR comprador.contato.telefone IS NULL)   AS pedidos_com_contato_nulo_no_ods,
-  (SELECT count(DISTINCT chave_sistema) FROM silver_dev.gabarito.defeitos
-   WHERE sistema = 'passagemhub' AND tipo = 'contato_nulo')                       AS pedidos_com_o_defeito_no_gabarito,
-  (SELECT count(*) FROM silver_dev.ods.passagemhub_pedidos
-   WHERE NOT comprador.cpf RLIKE '^[0-9]{3}\\.[0-9]{3}\\.[0-9]{3}-[0-9]{2}$')     AS pedidos_com_cpf_fora_do_padrao_no_ods,
-  (SELECT count(DISTINCT chave_sistema) FROM silver_dev.gabarito.defeitos
-   WHERE sistema = 'passagemhub' AND tipo = 'cpf_fora_do_padrao')                 AS pedidos_com_cpf_fora_do_padrao_no_gabarito;
-
--- COMMAND ----------
-
--- MAGIC %md
--- MAGIC ## 6. O evento atrasado do *RotaCerta*: `seq` × `ts_operacao`
--- MAGIC
--- MAGIC Para cada frete, o status pela última operação **entregue** (maior `seq`) e pela última que **aconteceu** (maior
--- MAGIC `ts_operacao`). Onde os dois divergem, um `SEQUENCE BY seq` deixaria o frete com um status antigo. O ODS usa
--- MAGIC `ts_operacao` e tem de bater com a segunda coluna em todos os fretes.
-
--- COMMAND ----------
-
-WITH operacoes AS (
-  SELECT payload:id_frete::BIGINT AS id_frete, payload:seq::BIGINT AS seq,
-         payload:ts_operacao::TIMESTAMP AS ts_operacao, payload:status::STRING AS status
-  FROM bronze_dev.rotacerta.fretes
+WITH bronze_titulos AS (
+  SELECT * EXCEPT (_rescued_data, _ingestion_at, _file_name, _system_origin, _load_type, ordem)
+  FROM (
+    SELECT *, row_number() OVER (PARTITION BY id_titulo ORDER BY updated_at DESC) AS ordem
+    FROM bronze_dev.nucleo.titulos_pagar
+  )
+  WHERE ordem = 1
 ),
-por_frete AS (
-  SELECT id_frete,
-         max_by(status, seq)                         AS status_pela_seq,
-         max_by(status, struct(ts_operacao, seq))    AS status_pelo_ts
-  FROM operacoes
-  GROUP BY id_frete
-)
-SELECT
-  count(*)                                         AS fretes,
-  count_if(p.status_pela_seq <> p.status_pelo_ts)  AS fretes_com_status_errado_pela_seq,
-  count_if(o.status = p.status_pelo_ts)            AS ods_igual_ao_ts,
-  count_if(o.status <> p.status_pelo_ts)           AS ods_diferente_do_ts
-FROM por_frete p
-JOIN silver_dev.ods.rotacerta_fretes o USING (id_frete);
-
--- COMMAND ----------
-
--- O que o status errado diria ao cliente: o status pela seq × o status real
-WITH operacoes AS (
-  SELECT payload:id_frete::BIGINT AS id_frete, payload:seq::BIGINT AS seq,
-         payload:ts_operacao::TIMESTAMP AS ts_operacao, payload:status::STRING AS status
-  FROM bronze_dev.rotacerta.fretes
+bronze_fornecedores AS (
+  SELECT * EXCEPT (_rescued_data, _ingestion_at, _file_name, _system_origin, _load_type, ordem)
+  FROM (
+    SELECT *, row_number() OVER (PARTITION BY codigo_fornecedor ORDER BY updated_at DESC) AS ordem
+    FROM bronze_dev.nucleo.fornecedores
+  )
+  WHERE ordem = 1
 ),
-por_frete AS (
-  SELECT id_frete, max_by(status, seq) AS status_pela_seq, max_by(status, struct(ts_operacao, seq)) AS status_pelo_ts
-  FROM operacoes
-  GROUP BY id_frete
-)
-SELECT status_pelo_ts AS status_real, status_pela_seq AS status_com_sequence_by_seq, count(*) AS fretes
-FROM por_frete
-WHERE status_pela_seq <> status_pelo_ts
-GROUP BY ALL
-ORDER BY fretes DESC;
-
--- COMMAND ----------
-
--- As operações atrasadas no gabarito (uma linha por operação, com o instante real e o da entrega)
-SELECT count(*) AS operacoes_atrasadas, count(DISTINCT chave_sistema) AS fretes_afetados
-FROM silver_dev.gabarito.defeitos
-WHERE sistema = 'rotacerta' AND tipo = 'evento_atrasado';
-
--- COMMAND ----------
-
--- MAGIC %md
--- MAGIC ## 7. A consulta do atendimento
--- MAGIC
--- MAGIC O cliente liga: "comprei passagens, como elas estão?". O atendente procura pelo CPF nas duas origens da Viação. O
--- MAGIC ODS é por origem, então a consulta faz o que o ODS não faz: junta as duas, põe os status numa só lista e decide o
--- MAGIC que é "utilizada" no *PassagemHub*, que não informa a utilização (viagem antes da data do relógio da série).
--- MAGIC
--- MAGIC O preço de não integrar aparece aqui. O *Embarque* guarda o CPF com 11 dígitos; o *PassagemHub*, com máscara, e às
--- MAGIC vezes sem ela ou sem os zeros à esquerda. A consulta compara só os dígitos, mas o pedido em que a fonte perdeu os
--- MAGIC zeros não aparece.
-
--- COMMAND ----------
-
--- A data de hoje na série: o relógio simulado mais recente
-CREATE OR REPLACE TEMPORARY VIEW hoje AS
-SELECT max(data_simulada::DATE) AS data
-FROM read_files('/Volumes/bronze_dev/_controle/relogio/', format => 'json', multiLine => true);
-
--- COMMAND ----------
-
--- Um CPF que compra nos dois canais, com pedido no PassagemHub cujo CPF perdeu os zeros à esquerda
-CREATE OR REPLACE TEMPORARY VIEW cliente_exemplo AS
-SELECT min(c.cpf) AS cpf
-FROM silver_dev.ods.embarque_clientes c
-JOIN silver_dev.ods.passagemhub_pedidos p
-  ON TRIM(LEADING '0' FROM c.cpf) = regexp_replace(p.comprador.cpf, '[^0-9]', '')
-WHERE length(regexp_replace(p.comprador.cpf, '[^0-9]', '')) < 11;
-
--- COMMAND ----------
-
-WITH busca AS (SELECT cpf FROM cliente_exemplo),
-embarque AS (
-  SELECT 'embarque' AS sistema, CAST(p.id_passagem AS STRING) AS passagem, p.canal, p.data_viagem,
-         p.status AS status_na_origem,
-         CASE p.status WHEN 'emitida' THEN 'ativa' ELSE p.status END AS status
-  FROM silver_dev.ods.embarque_passagens p
-  JOIN silver_dev.ods.embarque_clientes c USING (id_cliente)
-  WHERE c.cpf = (SELECT cpf FROM busca)
+bronze_colaboradores AS (
+  SELECT * EXCEPT (_rescued_data, _ingestion_at, _file_name, _system_origin, _load_type, ordem)
+  FROM (
+    SELECT *, row_number() OVER (PARTITION BY matricula ORDER BY updated_at DESC) AS ordem
+    FROM bronze_dev.nucleo.colaboradores
+  )
+  WHERE ordem = 1
 ),
-passagemhub AS (
-  SELECT 'passagemhub' AS sistema, codigo_pedido AS passagem, pedido.canal, viagem.data AS data_viagem,
-         tipo AS status_na_origem,
-         CASE
-           WHEN tipo = 'cancelamento' THEN 'cancelada'
-           WHEN viagem.data < (SELECT data FROM hoje) THEN 'utilizada'
-           WHEN tipo = 'remarcacao' THEN 'remarcada'
-           ELSE 'ativa'
-         END AS status
-  FROM silver_dev.ods.passagemhub_pedidos
-  -- compara só os dígitos; o CPF que perdeu os zeros à esquerda não casa
-  WHERE regexp_replace(comprador.cpf, '[^0-9]', '') = (SELECT cpf FROM busca)
+bronze_ativos AS (
+  SELECT * EXCEPT (_rescued_data, _ingestion_at, _file_name, _system_origin, _load_type, ordem)
+  FROM (
+    SELECT *, row_number() OVER (PARTITION BY id_ativo ORDER BY updated_at DESC) AS ordem
+    FROM bronze_dev.nucleo.ativos
+  )
+  WHERE ordem = 1
 )
-SELECT * FROM embarque
+SELECT 'titulos_pagar' AS tabela,
+       (SELECT count(*) FROM (SELECT * FROM bronze_titulos EXCEPT ALL SELECT * FROM silver_dev.ods_nucleo.titulos_pagar)) AS so_na_bronze,
+       (SELECT count(*) FROM (SELECT * FROM silver_dev.ods_nucleo.titulos_pagar EXCEPT ALL SELECT * FROM bronze_titulos)) AS so_no_ods
 UNION ALL
-SELECT * FROM passagemhub
-ORDER BY data_viagem DESC;
+SELECT 'fornecedores',
+       (SELECT count(*) FROM (SELECT * FROM bronze_fornecedores EXCEPT ALL SELECT * FROM silver_dev.ods_nucleo.fornecedores)),
+       (SELECT count(*) FROM (SELECT * FROM silver_dev.ods_nucleo.fornecedores EXCEPT ALL SELECT * FROM bronze_fornecedores))
+UNION ALL
+SELECT 'colaboradores',
+       (SELECT count(*) FROM (SELECT * FROM bronze_colaboradores EXCEPT ALL SELECT * FROM silver_dev.ods_nucleo.colaboradores)),
+       (SELECT count(*) FROM (SELECT * FROM silver_dev.ods_nucleo.colaboradores EXCEPT ALL SELECT * FROM bronze_colaboradores))
+UNION ALL
+SELECT 'ativos',
+       (SELECT count(*) FROM (SELECT * FROM bronze_ativos EXCEPT ALL SELECT * FROM silver_dev.ods_nucleo.ativos)),
+       (SELECT count(*) FROM (SELECT * FROM silver_dev.ods_nucleo.ativos EXCEPT ALL SELECT * FROM bronze_ativos));
 
 -- COMMAND ----------
 
--- Os pedidos do mesmo cliente que a busca não encontrou (CPF sem os zeros à esquerda)
-SELECT codigo_pedido, comprador.cpf, tipo, viagem.data AS data_viagem
-FROM silver_dev.ods.passagemhub_pedidos
-WHERE regexp_replace(comprador.cpf, '[^0-9]', '') = TRIM(LEADING '0' FROM (SELECT cpf FROM cliente_exemplo))
-  AND length(regexp_replace(comprador.cpf, '[^0-9]', '')) < 11;
+-- Os tipos chegam do Parquet e passam pela Bronze sem mudar: o ODS não precisou de nenhum CAST
+DESCRIBE TABLE silver_dev.ods_nucleo.titulos_pagar;
 
 -- COMMAND ----------
 
--- Quantos pedidos do PassagemHub a busca por dígitos não encontra, no ODS inteiro
+-- MAGIC %md
+-- MAGIC ## 3. Volátil, como a fonte: o pagamento substitui a emissão, o cancelamento fica marcado
+-- MAGIC
+-- MAGIC Um título pago tem duas versões na Bronze (`aberto` e `pago`) e uma linha no ODS, a do pagamento. O título
+-- MAGIC cancelado chega com `excluido = true` e continua no ODS, com a flag, porque o *Núcleo* não apaga: só marca. A
+-- MAGIC 3FN do artigo 03 também o mantém, mas interpretado, com o nome do negócio (`cancelado = true`); o ODS guarda a
+-- MAGIC coluna como a fonte a chama.
+
+-- COMMAND ----------
+
+-- Um título pago: as versões na Bronze e a linha no ODS
+WITH exemplo AS (
+  SELECT min(id_titulo) AS id_titulo FROM silver_dev.ods_nucleo.titulos_pagar WHERE status = 'pago'
+)
+SELECT 'bronze' AS camada, t.id_titulo, t.status, t.data_pagamento, t.excluido, t.updated_at, t._file_name
+FROM bronze_dev.nucleo.titulos_pagar t JOIN exemplo USING (id_titulo)
+UNION ALL
+SELECT 'ods', o.id_titulo, o.status, o.data_pagamento, o.excluido, o.updated_at, NULL
+FROM silver_dev.ods_nucleo.titulos_pagar o JOIN exemplo USING (id_titulo)
+ORDER BY camada, updated_at;
+
+-- COMMAND ----------
+
+-- Os títulos cancelados: na Bronze, no ODS com excluido = true (e, se você rodou o 03_3fn, na 3FN com
+-- cancelado = true)
 SELECT
-  count(*)                                                                AS pedidos,
-  count_if(length(regexp_replace(comprador.cpf, '[^0-9]', '')) < 11)     AS cpf_sem_zeros_a_esquerda
-FROM silver_dev.ods.passagemhub_pedidos;
+  (SELECT count_if(excluido) FROM bronze_dev.nucleo.titulos_pagar)       AS cancelados_na_bronze,
+  (SELECT count_if(excluido) FROM silver_dev.ods_nucleo.titulos_pagar)  AS cancelados_no_ods;
+
+-- COMMAND ----------
+
+-- Rode o pipeline 03_3fn antes para ver esta linha.
+SELECT count_if(cancelado) AS cancelados_na_3fn FROM silver_dev.3fn.titulo_pagar;
+
+-- COMMAND ----------
+
+-- MAGIC %md
+-- MAGIC ## 4. O consumo operacional: a posição da tesouraria
+-- MAGIC
+-- MAGIC A pergunta de quem opera o contas a pagar é sobre agora: o que está em aberto, o que vence e o que já venceu. O
+-- MAGIC "agora" da série é simulado: aqui ele é o instante da mudança mais recente que o ODS já recebeu.
+-- MAGIC
+-- MAGIC As consultas filtram `NOT excluido`, como fariam no banco do ERP: o título cancelado está no ODS, mas não está
+-- MAGIC em aberto.
+
+-- COMMAND ----------
+
+CREATE OR REPLACE TEMPORARY VIEW agora AS
+SELECT max(updated_at) AS instante, max(updated_at)::DATE AS dia
+FROM silver_dev.ods_nucleo.titulos_pagar;
+
+SELECT * FROM agora;
+
+-- COMMAND ----------
+
+-- Títulos em aberto por situação do vencimento, por empresa do grupo
+SELECT
+  t.empresa,
+  CASE
+    WHEN t.data_vencimento < a.dia                      THEN '1. vencido'
+    WHEN t.data_vencimento = a.dia                      THEN '2. vence hoje'
+    WHEN t.data_vencimento <= date_add(a.dia, 7)        THEN '3. vence em até 7 dias'
+    ELSE                                                     '4. vence depois'
+  END                 AS situacao,
+  count(*)            AS titulos,
+  sum(t.valor)        AS valor
+FROM silver_dev.ods_nucleo.titulos_pagar t CROSS JOIN agora a
+WHERE t.status = 'aberto' AND NOT t.excluido
+GROUP BY ALL
+ORDER BY t.empresa, situacao;
+
+-- COMMAND ----------
+
+-- Os títulos que vencem hoje, com o contato do fornecedor: a junção é feita na consulta, dentro do mesmo sistema
+SELECT t.id_titulo, t.empresa, t.categoria, t.valor, t.data_vencimento,
+       f.razao_social, f.email, f.telefone
+FROM silver_dev.ods_nucleo.titulos_pagar t
+CROSS JOIN agora a
+LEFT JOIN silver_dev.ods_nucleo.fornecedores f USING (codigo_fornecedor)
+WHERE t.status = 'aberto' AND NOT t.excluido AND t.data_vencimento = a.dia
+ORDER BY t.valor DESC;
+
+-- COMMAND ----------
+
+-- MAGIC %md
+-- MAGIC ## 5. Micro-batches
+-- MAGIC
+-- MAGIC Rode estas consultas enquanto o job `tempo_real` entrega o dia, entre uma execução do `01_bronze` + `04_ods` e a
+-- MAGIC seguinte. No `tempo_real`, cada arquivo do *Núcleo* tem a hora da janela no nome
+-- MAGIC (`titulos_pagar_<AAAAMMDD>_<HHMM>.parquet`); fora dele, um arquivo por dia (`_0001`).
+
+-- COMMAND ----------
+
+-- O que a Bronze já recebeu do dia mais recente: arquivos de um minuto e o último deles
+SELECT to_date(updated_at) AS dia, count(DISTINCT _file_name) AS arquivos, count(*) AS versoes,
+       max(_file_name) AS ultimo_arquivo, max(updated_at) AS ultima_mudanca, max(_ingestion_at) AS ultima_ingestao
+FROM bronze_dev.nucleo.titulos_pagar
+WHERE to_date(updated_at) = (SELECT max(to_date(updated_at)) FROM bronze_dev.nucleo.titulos_pagar)
+GROUP BY ALL;
+
+-- COMMAND ----------
+
+-- O ODS está em dia com a Bronze? A mudança mais recente nas duas camadas (iguais depois de cada 04_ods)
+SELECT
+  (SELECT max(updated_at) FROM bronze_dev.nucleo.titulos_pagar)    AS ultima_mudanca_na_bronze,
+  (SELECT max(updated_at) FROM silver_dev.ods_nucleo.titulos_pagar) AS ultima_mudanca_no_ods;
+
+-- COMMAND ----------
+
+-- O que as últimas execuções mudaram no ODS, lido do Change Data Feed: emissões entram (insert), pagamentos
+-- substituem a linha (update_preimage e update_postimage), e cancelamentos também, marcando excluido = true
+SELECT _commit_version AS versao, _commit_timestamp AS gravado_em, _change_type AS mudanca, count(*) AS linhas
+FROM table_changes('silver_dev.ods_nucleo.titulos_pagar', 0)
+WHERE _commit_version > (SELECT max(_commit_version) - 5 FROM table_changes('silver_dev.ods_nucleo.titulos_pagar', 0))
+GROUP BY ALL
+ORDER BY versao DESC, mudanca;

@@ -6,7 +6,7 @@
 
 | Camada | Lê de | Grava em |
 |---|---|---|
-| Silver | a Bronze (`bronze_dev`), construída no artigo 01 | `silver_dev.ods` |
+| Silver | a Bronze (`bronze_dev`), construída no artigo 01 | `silver_dev.ods_nucleo` |
 
 O sufixo `_dev` vem do target `dev` do bundle, o padrão. Com `-t prod`, os catálogos são `bronze_prd`, `silver_prd` e `gold_prd`.
 
@@ -22,15 +22,15 @@ databricks bundle deploy -p <seu-perfil>
 
 A landing zone já deve estar pronta: ela é construída no artigo 00, com o `00_setup`, que roda uma vez para a série inteira ([Como gerar os dados](../00-gerador/README.md#como-gerar-os-dados)). Se você ainda não a construiu, comece por ali e siga a ordem dos artigos até aqui.
 
-## As fontes que este artigo usa
+## A fonte que este artigo usa
 
-O artigo trabalha com estes sistemas, já ingeridos na Bronze pelo artigo 01:
+O artigo trabalha com um sistema, já ingerido na Bronze pelo artigo 01:
 
 | Schema | Sistema | Como entrega |
 |---|---|---|
-| `embarque` | *Embarque*, bilhetagem da ModelBricks Viação | CDC em JSON: uma linha por operação `I`/`U`/`D` |
-| `passagemhub` | *PassagemHub*, marketplace parceiro da Viação | páginas de uma API em JSON aninhado, com eventos de venda, cancelamento e remarcação |
-| `rotacerta` | *RotaCerta*, TMS da ModelBricks Cargas | CDC de fretes em JSON, como o *Embarque* |
+| `nucleo` | *Núcleo*, ERP corporativo do Grupo ModelBricks | incremental por `updated_at` em Parquet: a linha inteira a cada mudança, com exclusão lógica (`excluido = true`) |
+
+O *Núcleo* é a única origem da série em Parquet: os tipos (`DECIMAL`, `DATE`, `TIMESTAMP`) chegam no arquivo e passam pela Bronze sem mudar, então o ODS não precisa de nenhuma transformação além de manter a última versão. O dicionário de dados está em [`00-gerador/docs/nucleo.md`](../00-gerador/docs/nucleo.md).
 
 ## Como construir o ODS
 
@@ -40,43 +40,62 @@ Depois do deploy, e com a Bronze já construída pelo pipeline `01_bronze`, rode
 databricks bundle run 04_ods -p <seu-perfil>
 ```
 
-**`04_ods`** (Lakeflow Spark Declarative Pipelines, em compute serverless) lê a Bronze em `bronze_dev` e grava em `silver_dev.ods` o **estado atual** de cada registro dos três sistemas: uma linha por chave, aplicada pelo `AUTO CDC` em SCD1. Ele não lê o gabarito nem as tabelas dos artigos 02 e 03.
+**`04_ods`** (Lakeflow Spark Declarative Pipelines, em compute serverless) lê a Bronze do *Núcleo* em `bronze_dev.nucleo` e grava em `silver_dev.ods_nucleo` o **estado atual** de cada registro: uma linha por chave, aplicada pelo `AUTO CDC` em SCD1. Ele não lê o gabarito nem as tabelas dos artigos 02 e 03.
 
 ### As tabelas
 
-O ODS é **por origem**: uma tabela por entidade de cada sistema, com o sistema no nome e as colunas da fonte. Um notebook SQL por sistema, em [`src/`](src/):
+O ODS é **por origem** e é a camada da Silver mais próxima da fonte: um schema por sistema (`ods_nucleo`), com as tabelas, as colunas e os tipos do *Núcleo*. Uma consulta escrita para o banco do ERP roda aqui trocando só o nome do schema. Um notebook SQL, [`src/nucleo.sql`](src/nucleo.sql):
 
-| Notebook | Tabelas | Chave | O que muda no lugar |
-|---|---|---|---|
-| [`embarque.sql`](src/embarque.sql) | `embarque_clientes`, `embarque_tarifas`, `embarque_passagens` | `id_cliente`, `id_tarifa`, `id_passagem` | O status e a data da viagem da passagem; o valor da tarifa no reajuste. O estorno (`D`) remove a passagem |
-| [`passagemhub.sql`](src/passagemhub.sql) | `passagemhub_pedidos` | `codigo_pedido` (`pedido.codigo`) | O evento mais recente do pedido: venda, cancelamento ou remarcação, com a data da viagem vigente |
-| [`rotacerta.sql`](src/rotacerta.sql) | `rotacerta_clientes`, `rotacerta_caminhoes`, `rotacerta_fretes` | `id_cliente`, `id_caminhao`, `id_frete` | O status do frete, da abertura à entrega |
+| Tabela | Chave | O que muda no lugar |
+|---|---|---|
+| `titulos_pagar` | `id_titulo` | O pagamento substitui a emissão (`status`, `data_pagamento`). O título cancelado fica, com `excluido = true` |
+| `fornecedores` | `codigo_fornecedor` | O telefone. O fornecedor excluído fica, com `excluido = true` |
+| `colaboradores` | `matricula` | O cargo |
+| `ativos` | `id_ativo` | O `valor_contabil`, a cada depreciação mensal |
+| `notas_fiscais` | `numero_nota` | Nada: a nota tem uma versão só, a emissão |
 
 As escolhas do código, explicadas no artigo:
 
-- **Por origem, sem integração.** O ODS não junta o *Embarque* e o *PassagemHub*, nem procura o mesmo cliente nos dois. Cada tabela mostra o que o sistema de origem mostraria.
-- **Sem correção.** O ODS só dá tipo aos campos. O CPF do *PassagemHub* fica com a máscara, ou sem ela e sem os zeros à esquerda nos pedidos em que a fonte mandou assim; o nome abreviado e o contato nulo também ficam.
-- **Volátil.** `AUTO CDC ... STORED AS SCD TYPE 1`: a mudança substitui a linha. No *Embarque*, `APPLY AS DELETE WHEN op = 'D'` remove a passagem estornada. O cancelamento é um status, e a passagem cancelada continua no ODS.
-- **A ordem do negócio, e não a da entrega.** `SEQUENCE BY STRUCT(ts_operacao, seq)` nos sistemas de CDC: o instante em que a operação aconteceu decide, e a `seq` só desempata. No *RotaCerta*, cerca de 2% das mudanças de status chegam atrasadas, com `seq` maior que a de mudanças posteriores; com `SEQUENCE BY seq`, parte dos fretes ficaria com um status antigo. No *PassagemHub*, `SEQUENCE BY ocorrido_em`.
-- **A reentrega não muda nada.** A operação duplicada do *Embarque* chega com a mesma `seq` e o mesmo `ts_operacao`, e o `AUTO CDC` a reconhece como já aplicada.
-- **O *PassagemHub* na forma da API.** A view expande a página com `variant_explode` (um evento por linha), e os objetos `pedido`, `comprador`, `viagem`, `valores` e `pagamento` viram colunas `STRUCT`. O `pedido.codigo` é copiado para `codigo_pedido`, porque a chave do `AUTO CDC` precisa estar no primeiro nível. O `pagamento`, que a API passa a mandar em 05/01/2026, é nulo nos pedidos anteriores.
-- **`seq` e `ts_operacao` ficam na tabela:** dizem qual operação deixou a linha como está e quando. Os metadados da Bronze (`_ingestion_at`, `_file_name`...) não vêm para o ODS.
+- **Por origem, como está.** O ODS não junta o *Núcleo* com outros sistemas nem corrige valores. Cada linha é, coluna por coluna, a última versão que o *Núcleo* entregou.
+- **Sem portões de qualidade.** Não há expectation, descarte nem quarentena: o que a fonte tem chega ao ODS. As regras de qualidade ficam com a 3FN e o Data Vault, fora do caminho do consumo operacional.
+- **Volátil, como a fonte.** `AUTO CDC ... STORED AS SCD TYPE 1`: a versão nova substitui a linha. O *Núcleo* não apaga registros: marca a exclusão com `excluido = true`. O ODS faz o mesmo, e o título cancelado e o fornecedor excluído continuam na tabela, com a flag, como no ERP. Se a fonte apagasse de verdade, o ODS apagaria (`APPLY AS DELETE WHEN`).
+- **A ordem do negócio.** `SEQUENCE BY updated_at`, o instante da mudança na fonte. Uma chave nunca tem duas versões com o mesmo `updated_at`.
+- **Colunas.** Saem só a `_rescued_data` do Auto Loader e os metadados da Bronze (`_ingestion_at`, `_file_name`...), que não existem na fonte. O `updated_at` e o `excluido` ficam: são colunas do ERP.
+- **Change Data Feed.** As tabelas são criadas com `delta.enableChangeDataFeed = false`, e o pipeline usa o CDF automático, com feed desde a primeira versão. A verificação o usa para mostrar o que cada execução mudou.
 
 ## Como conferir o resultado
 
-As consultas do artigo estão no notebook [`consultas/verificacao.sql`](consultas/verificacao.sql), que o deploy envia para a pasta do bundle no workspace. Ele não faz parte do pipeline. Cobre: uma linha por chave (ODS contra as chaves distintas da Bronze), o estorno que some e o cancelamento que fica, uma passagem remarcada na Bronze e no ODS, os pedidos do *PassagemHub* por tipo de evento, os defeitos preservados (formatos de CPF e contato nulo, conferidos com o `gabarito`), o evento atrasado do *RotaCerta* (quantos fretes ficariam com o status errado com `SEQUENCE BY seq`) e a consulta do atendimento.
+As consultas do artigo estão no notebook [`consultas/verificacao.sql`](consultas/verificacao.sql), que o deploy envia para a pasta do bundle no workspace. Ele não faz parte do pipeline. Cobre: uma linha por chave (ODS contra a última versão de cada chave na Bronze), a igualdade coluna por coluna entre o ODS e a última versão da Bronze, o título pago e o cancelado (que fica no ODS com o `excluido = true` da fonte e na 3FN com `cancelado = true`), a posição da tesouraria (títulos em aberto por situação do vencimento e os que vencem hoje, com o contato do fornecedor) e o acompanhamento dos micro-batches.
 
-A consulta do atendimento procura as passagens de um CPF nas duas origens da Viação. Como o ODS é por origem, é a consulta que junta as duas, harmoniza o status (`ativa`, `remarcada`, `cancelada`, `utilizada`) e considera utilizada a passagem do *PassagemHub* com viagem antes da data do relógio da série (`bronze_dev._controle.relogio`), porque o marketplace não informa a utilização. Ela compara só os dígitos do CPF e mostra o limite: os pedidos em que a fonte perdeu os zeros à esquerda não aparecem.
+## Em micro-batches (`tempo_real`)
+
+O ODS é a camada de consumo operacional, e quem opera quer ver a mudança logo depois que ela acontece. O job `tempo_real` simula isso: ele avança o relógio da série em um dia, como o `avancar_tempo`, mas entrega o *Núcleo* ao longo do tempo real, em arquivos de um minuto simulado (`titulos_pagar_<AAAAMMDD>_<HHMM>.parquet`), em vez de um arquivo por dia. Os outros sistemas chegam de uma vez, no início.
+
+Dispare o job sem esperar o fim e, enquanto ele roda, rode a Bronze e o ODS, um depois do outro, quantas vezes quiser:
+
+```bash
+databricks bundle run tempo_real -p <seu-perfil> --no-wait --params velocidade=10,hora_inicio=8,hora_fim=10
+
+databricks bundle run 01_bronze -p <seu-perfil>
+databricks bundle run 04_ods -p <seu-perfil>
+```
+
+- Com `velocidade=10`, passam 10 minutos simulados a cada minuto real; a faixa das 8h às 10h dura 12 minutos. O que o *Núcleo* entrega depois das 10h chega de uma vez, no fim. Os parâmetros estão no [README do gerador](../00-gerador/README.md#6-entregar-um-dia-em-tempo-real-artigo-04).
+- Cada execução da Bronze ingere só os arquivos novos, e cada execução do ODS aplica só as versões novas: as streaming tables guardam até onde leram. A seção 5 da verificação mostra o último arquivo que chegou e o que cada execução mudou.
+- A latência do ODS é a soma das duas execuções, com a partida do compute serverless. É ela, e não a velocidade do gerador, que define o intervalo entre os micro-batches: minutos, e não segundos.
+- O relógio da série só avança quando o dia termina. Se o job cair, rode-o de novo: ele continua de onde parou.
+
+Os pipelines continuam acionados (*triggered*). O modo contínuo manteria o compute ligado o tempo todo, gastaria a cota do Free Edition e exigiria mudar a definição da Bronze.
 
 ## Como avançar o tempo (`avancar_tempo`)
 
-Depois do `00_setup`, o relógio simulado está em 31/12/2025. Para ver novos lotes chegarem à landing, avance o relógio da série:
+Depois do `00_setup`, o relógio simulado está em 31/12/2025. Para ver novos lotes chegarem à landing de uma vez, um arquivo por dia, avance o relógio da série:
 
 ```bash
 databricks bundle run avancar_tempo -p <seu-perfil> --params dias=1
 ```
 
-O job gera os lotes dos dias seguintes de todos os sistemas e grava apenas arquivos novos: nenhum arquivo já entregue muda. Avançar 3 dias de uma vez produz o mesmo conteúdo que avançar 1 dia três vezes. Alguns eventos do roteiro ficam de propósito depois de 31/12/2025, como a coluna nova no payload do *PassagemHub* (05/01/2026) e o reajuste de tarifas do *Embarque* (12/01/2026), para que você os veja acontecer. As datas estão na seção `eventos:` do [roteiro](../00-gerador/src/modelbricks_gerador/roteiro.yaml).
+O job gera os lotes dos dias seguintes de todos os sistemas e grava apenas arquivos novos: nenhum arquivo já entregue muda. Avançar 3 dias de uma vez produz o mesmo conteúdo que avançar 1 dia três vezes. Um dia começado pelo `tempo_real` não pode ser terminado pelo `avancar_tempo`, nem o contrário: as linhas do *Núcleo* chegariam em dobro na Bronze, e o job para com um erro que diz qual dos dois rodar de novo.
 
 Depois de avançar o tempo, rode de novo o pipeline do artigo 01 e então o deste artigo: cada camada só enxerga o que a anterior já processou.
 
@@ -85,17 +104,9 @@ databricks bundle run 01_bronze -p <seu-perfil>
 databricks bundle run 04_ods -p <seu-perfil>
 ```
 
-O ODS continua com uma linha por passagem, por pedido e por frete. As passagens estornadas no dia somem, as canceladas e remarcadas mudam de status, e os fretes avançam de etapa. Para ver o que mudou numa execução, leia o Change Data Feed da tabela, que o pipeline liga nas tabelas de `AUTO CDC`:
-
-```sql
-SELECT _change_type, count(*)
-FROM table_changes('silver_dev.ods.embarque_passagens', <versão anterior + 1>)
-GROUP BY _change_type;
-```
-
 ## Recursos do Free Edition
 
-O workspace do Free Edition tem uma cota diária de compute (estourá-la desliga o compute pelo resto do dia) e aceita poucas execuções simultâneas de jobs e pipelines. Rode os pipelines um de cada vez, na ordem da série. O `04_ods` roda acionado (*triggered*), uma vez depois de cada avanço do relógio; o modo contínuo manteria o compute ligado e gastaria a cota.
+O workspace do Free Edition tem uma cota diária de compute (estourá-la desliga o compute pelo resto do dia) e aceita poucas execuções simultâneas de jobs e pipelines. Rode os pipelines um de cada vez, na ordem da série. O `tempo_real` ocupa compute enquanto espera os minutos passarem: prefira uma faixa curta.
 
 Para recomeçar a série do zero, rode o `00_setup` com `reset=true`. Ele apaga os três catálogos, inclusive as tabelas que os pipelines dos artigos criaram, e grava a carga inicial de novo; depois, refaça os artigos a partir do 01.
 
