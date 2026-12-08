@@ -39,7 +39,7 @@ CREATE OR REFRESH MATERIALIZED VIEW passagem (
   canal              STRING          COMMENT 'guiche ou site.',
   valor              DECIMAL(10,2)   COMMENT 'Valor pago, em R$.',
   status             STRING          COMMENT 'Último status antes do estorno: emitida, remarcada, cancelada ou utilizada.',
-  estornada          BOOLEAN NOT NULL COMMENT 'Verdadeiro se o Embarque estornou a passagem (operação D). A 3FN a mantém e a marca; o ODS a apaga.',
+  estornada          BOOLEAN NOT NULL COMMENT 'Verdadeiro se o Embarque estornou a passagem (operação D). A 3FN a mantém e a marca.',
   CONSTRAINT passageiro_existe EXPECT (pessoa_id IS NOT NULL),
   CONSTRAINT linha_existe EXPECT (linha_id IS NOT NULL),
   CONSTRAINT pk_passagem PRIMARY KEY (passagem_id),

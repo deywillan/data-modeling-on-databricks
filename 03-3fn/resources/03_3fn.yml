@@ -14,7 +14,7 @@ resources:
   jobs:
     # Job 03_funcoes: cria as funções SQL do Unity Catalog em silver_<amb>.3fn (normaliza_documento,
     # digito_verificador_cpf, cpf_valido, normaliza_placa e converte_valor_brl). Ficam fora do pipeline porque o SQL
-    # do pipeline só chama funções, não as cria. O ODS (artigo 04) as reaproveita.
+    # do pipeline só chama funções, não as cria.
     03_funcoes:
       name: 03_funcoes
       tasks:
