@@ -19,7 +19,9 @@ from modelbricks_gerador.escritor import Arquivo
 # O falso não executa Spark (o mundo verdadeiro fica vazio, fixture `mundo_vazio`), e o que se
 # testa aqui é só onde o destino grava.
 _SO_IBGE = geracoes.roteiro_so_ibge()
-_CSV_IBGE = "ibge/municipios/2025-12-31/municipios_20251231_0001.csv"
+# O IBGE entrega uma lista por ano, em 02/01: a carga inicial até 31/12/2025 tem as de 2024 e 2025.
+_CSV_IBGE_2024 = "ibge/municipios/2024-01-02/municipios_20240102_0001.csv"
+_CSV_IBGE = "ibge/municipios/2025-01-02/municipios_20250102_0001.csv"
 
 
 class _UnityCatalogFalso:
@@ -126,9 +128,10 @@ def test_a_carga_inicial_cria_os_tres_catalogos_da_serie_com_um_schema_por_siste
 def test_cada_arquivo_cai_no_volume_do_proprio_sistema_e_o_relogio_em_controle(uc):
     gerar_carga_inicial(_destino(uc), spark=uc, roteiro=_SO_IBGE)
 
-    assert "/Volumes/bronze_t1/ibge/landing/municipios/2025-12-31/municipios_20251231_0001.csv" in uc.arquivos
+    assert "/Volumes/bronze_t1/ibge/landing/municipios/2024-01-02/municipios_20240102_0001.csv" in uc.arquivos
+    assert "/Volumes/bronze_t1/ibge/landing/municipios/2025-01-02/municipios_20250102_0001.csv" in uc.arquivos
     assert "/Volumes/bronze_t1/_controle/relogio/2025-12-31.json" in uc.arquivos
-    assert len(uc.arquivos) == 2
+    assert len(uc.arquivos) == 3
 
 
 def test_o_gabarito_vai_para_um_schema_do_silver(uc):
@@ -142,8 +145,9 @@ def test_listar_e_ler_usam_os_caminhos_do_contrato(uc):
     destino = _destino(uc)
     gerar_carga_inicial(destino, spark=uc, roteiro=_SO_IBGE)
 
-    assert sorted(destino.listar("")) == sorted([_CSV_IBGE, "_controle/relogio/2025-12-31.json"])
-    assert destino.listar("ibge/municipios") == [_CSV_IBGE]
+    assert sorted(destino.listar("")) == sorted([_CSV_IBGE_2024, _CSV_IBGE, "_controle/relogio/2025-12-31.json"])
+    assert destino.listar("ibge/municipios") == [_CSV_IBGE_2024, _CSV_IBGE]
+    assert destino.listar("ibge/municipios/2025-01-02") == [_CSV_IBGE], "a listagem começa na pasta pedida"
     assert destino.listar("_controle") == ["_controle/relogio/2025-12-31.json"]
     assert destino.listar("rastro") == []
     assert destino.ler(_CSV_IBGE).startswith(b"cod_municipio,nome_municipio")

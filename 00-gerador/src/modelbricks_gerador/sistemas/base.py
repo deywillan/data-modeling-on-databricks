@@ -11,7 +11,7 @@ Também ficam aqui os utilitários de semente por lote, comuns a todos os sistem
 
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from functools import cached_property
 from typing import TYPE_CHECKING
 
@@ -35,6 +35,10 @@ class Contexto:
     carga: Carga
     escala: float
     carga_inicial: bool  # True na carga inicial do gerar_carga_inicial; False no avancar_tempo
+    # True no job `tempo_real`: os sistemas que entregam em tempo real (hoje só o *Núcleo*)
+    # dividem o lote do dia em janelas de um minuto, cada uma com o `instante` em que fica
+    # disponível. Os demais sistemas ignoram o campo e entregam como no `avancar_tempo`.
+    tempo_real: bool = False
 
     def defeitos(self, sistema: str) -> Defeitos:
         """Defeitos do sistema, com as taxas do roteiro."""
@@ -82,6 +86,9 @@ class Lote:
     formato: FormatoDeEntrega
     registros: int  # linhas (ou operações) no arquivo
     arquivo: Arquivo
+    # Instante simulado em que o arquivo fica disponível, só na entrega em tempo real (fim da
+    # janela de um minuto). `None`: o lote chega inteiro, no início do dia.
+    instante: datetime | None = None
 
 
 @dataclass(frozen=True)

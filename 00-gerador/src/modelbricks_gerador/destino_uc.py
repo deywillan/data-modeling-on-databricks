@@ -104,10 +104,13 @@ class DestinoUC:
         else:
             local = localizar(prefixo)
             raizes = [(local.schema, local.volume)]
+        # Com um prefixo de pasta dentro do Volume (ex.: `nucleo/titulos_pagar/2026-01-13`), a
+        # listagem começa nela, em vez de percorrer o Volume inteiro do sistema.
+        dentro = localizar(prefixo).resto if prefixo and prefixo != SCHEMA_CONTROLE else ""
         caminhos = []
         for schema, volume in raizes:
             base = f"{self.raiz_do_volume(schema, volume)}/"
-            for caminho in self._listar_arquivos(base):
+            for caminho in self._listar_arquivos(base + dentro):
                 contrato = caminho_do_contrato(Local(schema, volume, caminho.removeprefix(base)))
                 if not prefixo or contrato == prefixo or contrato.startswith(prefixo + "/"):
                     caminhos.append(contrato)

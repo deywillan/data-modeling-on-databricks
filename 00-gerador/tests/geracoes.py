@@ -34,7 +34,9 @@ from pathlib import Path
 import pyarrow.parquet as pq
 import yaml
 
-from modelbricks_gerador import DestinoLocal, Resultado, avancar_tempo, carregar_roteiro, gerar_carga_inicial
+from modelbricks_gerador import (
+    DestinoLocal, Resultado, Ritmo, avancar_tempo, carregar_roteiro, gerar_carga_inicial, tempo_real,
+)
 from modelbricks_gerador.roteiro import Carga
 
 RAIZ_GERADOR = Path(__file__).resolve().parents[1]
@@ -95,8 +97,9 @@ def texto_do_roteiro(variante: str, sistemas: tuple[str, ...] | None = None) -> 
 class Geracao:
     """Uma sequência de chamadas da API num destino novo.
 
-    `passos`: `("gerar", data_ate)` e `("avancar", dias)`, na ordem. O destino é copiado
-    depois de cada passo (`Gerada.etapas`), para os testes compararem o antes e o depois.
+    `passos`: `("gerar", data_ate)`, `("avancar", dias)` e `("tempo_real", velocidade)`, na ordem.
+    O `tempo_real` roda sem esperar (o relógio real é trocado por um que não dorme). O destino é
+    copiado depois de cada passo (`Gerada.etapas`), para os testes compararem o antes e o depois.
     """
 
     nome: str
@@ -114,6 +117,11 @@ LEGADOS = Geracao(  # até a segunda-feira 05/01/2026, com o Embarque sujo (test
     "legados", ("embarque", "solticket", "solfin"), 0.1, "embarque_sujo", (("gerar", date(2026, 1, 5)),),
 )
 PATIO = Geracao("patio", ("patio",), 0.2, "teste", (("gerar", date(2026, 1, 3)),))
+# O dia seguinte à carga inicial entregue pelo tempo_real; comparado com o mesmo dia da PRINCIPAL,
+# entregue pelo avancar_tempo (test_tempo_real).
+NUCLEO_TEMPO_REAL = Geracao(
+    "nucleo_tempo_real", ("nucleo",), 0.05, "teste", (("gerar", CARGA_INICIAL), ("tempo_real", 10)),
+)
 
 # Gerações dos testes marcados como `lento`.
 # O Rastro e o IBGE dependem da data da carga inicial (janela de telemetria e data do arquivo
@@ -197,6 +205,8 @@ def _executar(geracao: Geracao, trabalho: Path, spark) -> None:
     for indice, (passo, valor) in enumerate(geracao.passos):
         if passo == "gerar":
             r = gerar_carga_inicial(destino, escala=geracao.escala, ate=valor, spark=spark, roteiro=caminho_roteiro)
+        elif passo == "tempo_real":
+            r = tempo_real(destino, Ritmo(valor), spark=spark, roteiro=caminho_roteiro, dormir=lambda _: None)
         else:
             r = avancar_tempo(destino, valor, spark=spark, roteiro=caminho_roteiro)
         resultados.append({**asdict(r), "data_relogio": r.data_relogio.isoformat()})
