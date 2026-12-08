@@ -234,10 +234,23 @@ SELECT
 
 -- COMMAND ----------
 
+-- O feed de uma streaming table não pode ser lido atravessando um full refresh (o table_changes falha com
+-- "Invalid Streaming Table CDF"). A leitura começa na criação da tabela ou no último full refresh, o que for mais
+-- recente; o table_changes exige uma constante, então a versão vai numa variável de sessão.
+DECLARE OR REPLACE VARIABLE versao_inicial BIGINT;
+
+SET VAR versao_inicial = (
+  SELECT max(version) FROM (DESCRIBE HISTORY silver_dev.ods_nucleo.titulos_pagar)
+  WHERE operation IN ('CREATE TABLE', 'DLT REFRESH')
+);
+
+-- COMMAND ----------
+
 -- O que as últimas execuções mudaram no ODS, lido do Change Data Feed: emissões entram (insert), pagamentos
--- substituem a linha (update_preimage e update_postimage), e cancelamentos também, marcando excluido = true
+-- substituem a linha (update_preimage e update_postimage), e cancelamentos também, marcando excluido = true. Depois
+-- de um full refresh, a primeira versão mostra a tabela inteira saindo (delete) e entrando de novo (insert).
 SELECT _commit_version AS versao, _commit_timestamp AS gravado_em, _change_type AS mudanca, count(*) AS linhas
-FROM table_changes('silver_dev.ods_nucleo.titulos_pagar', 0)
-WHERE _commit_version > (SELECT max(_commit_version) - 5 FROM table_changes('silver_dev.ods_nucleo.titulos_pagar', 0))
+FROM table_changes('silver_dev.ods_nucleo.titulos_pagar', versao_inicial)
 GROUP BY ALL
-ORDER BY versao DESC, mudanca;
+ORDER BY versao DESC, mudanca
+LIMIT 20;
