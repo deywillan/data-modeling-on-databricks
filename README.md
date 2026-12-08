@@ -23,12 +23,12 @@ As pastas **não são autocontidas**: cada artigo lê o que os anteriores constr
 | 02 — Historização | [`02-historizacao/`](02-historizacao/README.md) | transversal, com exemplos na Silver |
 | 03 — 3FN | [`03-3fn/`](03-3fn/README.md) | Silver |
 | 04 — ODS | [`04-ods/`](04-ods/README.md) | Silver |
-| 05 — Raw Vault | [`05-raw-vault/`](05-raw-vault/README.md) | Silver |
-| 06 — Business Vault | [`06-business-vault/`](06-business-vault/README.md) | Silver |
-| 07 — Star Schema | [`07-star-schema/`](07-star-schema/README.md) | Gold |
-| 08 — Snowflake | [`08-snowflake/`](08-snowflake/README.md) | Gold |
-| 09 — OBT | [`09-obt/`](09-obt/README.md) | Gold |
-| 10 — Data Marts | [`10-data-marts/`](10-data-marts/README.md) | Gold |
+| 05 — Raw Vault | `05-raw-vault/` (em breve) | Silver |
+| 06 — Business Vault | `06-business-vault/` (em breve) | Silver |
+| 07 — Star Schema | `07-star-schema/` (em breve) | Gold |
+| 08 — Snowflake | `08-snowflake/` (em breve) | Gold |
+| 09 — OBT | `09-obt/` (em breve) | Gold |
+| 10 — Data Marts | `10-data-marts/` (em breve) | Gold |
 
 ## Pré-requisitos
 

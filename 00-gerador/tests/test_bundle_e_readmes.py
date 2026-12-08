@@ -27,8 +27,12 @@ def _readme(artigo: str) -> str:
     return (RAIZ_REPOSITORIO / artigo / "README.md").read_text(encoding="utf-8")
 
 
-def test_a_serie_tem_os_dez_artigos():
-    assert [a[:2] for a in ARTIGOS] == [f"{n:02d}" for n in range(1, 11)]
+def test_os_artigos_publicados_seguem_a_ordem_da_serie():
+    """A pasta de um artigo só entra no repositório quando ele é publicado, e a série é construída em
+    ordem: as pastas existentes são 01, 02, ... sem buraco, até no máximo 10."""
+    numeros = [a[:2] for a in ARTIGOS]
+    assert numeros == [f"{n:02d}" for n in range(1, len(numeros) + 1)]
+    assert 1 <= len(numeros) <= 10
 
 
 def test_o_00_setup_chama_o_gerador_para_a_serie_e_roda_em_serverless():
