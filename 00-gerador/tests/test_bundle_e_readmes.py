@@ -19,7 +19,8 @@ ARTIGOS = sorted(p.name for p in RAIZ_REPOSITORIO.iterdir() if re.fullmatch(r"\d
 
 
 def _jobs(caminho) -> dict:
-    return yaml.safe_load(caminho.read_text(encoding="utf-8"))["resources"]["jobs"]
+    """Jobs declarados no arquivo de recursos (vazio se ele só declara pipelines)."""
+    return yaml.safe_load(caminho.read_text(encoding="utf-8"))["resources"].get("jobs") or {}
 
 
 def _readme(artigo: str) -> str:
@@ -53,11 +54,22 @@ def test_o_avancar_tempo_avanca_a_serie_inteira():
     assert not [p for p in tarefa["python_wheel_task"]["parameters"] if p.startswith("--artigo")]
 
 
+def test_o_tempo_real_avanca_um_dia_com_o_ritmo_como_parametro():
+    job = _jobs(geracoes.RAIZ_GERADOR / "resources" / "tempo_real.job.yml")["tempo_real"]
+
+    assert {p["name"]: p["default"] for p in job["parameters"]} == {"velocidade": "10", "hora_inicio": "8", "hora_fim": "18"}
+    (tarefa,) = job["tasks"]
+    assert tarefa["python_wheel_task"]["entry_point"] == "tempo_real"
+    assert "--ambiente=${var.ambiente}" in tarefa["python_wheel_task"]["parameters"]
+    assert "job_cluster_key" not in tarefa and "new_cluster" not in job, "só compute serverless"
+
+
 def test_os_pontos_de_entrada_dos_jobs_existem_no_pacote():
     texto = (geracoes.RAIZ_GERADOR / "pyproject.toml").read_text(encoding="utf-8")
 
     assert 'gerar_carga_inicial = "modelbricks_gerador.cli:gerar_carga_inicial"' in texto
     assert 'avancar_tempo = "modelbricks_gerador.cli:avancar_tempo"' in texto
+    assert 'tempo_real = "modelbricks_gerador.cli:tempo_real"' in texto
 
 
 @pytest.mark.parametrize("artigo", ARTIGOS)
@@ -114,6 +126,7 @@ def test_o_readme_do_gerador_explica_como_gerar_os_dados():
     assert "conteúdo prático do artigo 00" in texto
     assert "databricks bundle run 00_setup -p <seu-perfil>" in texto
     assert "databricks bundle run avancar_tempo -p <seu-perfil> --params dias=1" in texto
+    assert "databricks bundle run tempo_real -p <seu-perfil>" in texto
     assert not re.search(r"\ba\d{2}_(bronze|silver|gold)_", texto)
     assert not re.search(r"\b(0[1-9]|10)_setup\b", texto)
 

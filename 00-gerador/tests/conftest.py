@@ -48,6 +48,7 @@ _GERACOES = {
     "legados": geracoes.LEGADOS,
     "legados_em_partes": geracoes.LEGADOS_EM_PARTES,
     "patio": geracoes.PATIO,
+    "nucleo_tempo_real": geracoes.NUCLEO_TEMPO_REAL,
     "patio_em_partes": geracoes.PATIO_EM_PARTES,
     "mundo_de_novo": geracoes.MUNDO,
 }
@@ -167,6 +168,13 @@ def legados(request, tmp_path_factory):
 def patio(request, tmp_path_factory):
     """Pátio na escala 0,2 (população de clientes para medir taxas), até 03/01/2026."""
     return _obter(geracoes.PATIO, request, tmp_path_factory)
+
+
+@pytest.fixture(scope="session")
+def nucleo_tempo_real(request, tmp_path_factory):
+    """Núcleo na escala 0,05 (roteiro de teste, como na principal): carga inicial até 31/12/2025
+    e o dia 01/01/2026 entregue pelo tempo_real, sem esperar."""
+    return _obter(geracoes.NUCLEO_TEMPO_REAL, request, tmp_path_factory)
 
 
 # Gerações usadas só por testes marcados como `lento`.

@@ -26,6 +26,10 @@ a dia com o seed do lote daquele dia (seed base, sistema, data), então continua
 `avancar_tempo`. O motor genérico (`incremental.py`) monta os lotes. Números no
 `roteiro.yaml` (`parametros.nucleo`).
 
+Tempo real: no job `tempo_real` (`contexto.tempo_real`), o *Núcleo* é o sistema que entrega
+ao longo do dia. O lote diário é dividido em janelas de um minuto (um arquivo por entidade e
+minuto com mudanças, `<entidade>_<AAAAMMDD>_<HHMM>.parquet`), com as mesmas linhas.
+
 Defeitos (`defeitos.py`), aplicados só quando o roteiro dá taxa ao *Núcleo*: CPF fora do
 padrão e nome abreviado nos colaboradores, contato nulo nos fornecedores e evento atrasado
 em todas as entidades. O roteiro do Estudo de Caso não dá taxa ao *Núcleo*.
@@ -63,7 +67,8 @@ def projetar(contexto: Contexto, inicio: date, fim: date) -> Entrega:
         Versoes("ativos", ("id_ativo",), projecao.atrasar(
             projecao.versoes_ativos(), Alvo("ativos", ("id_ativo",), "veiculos", "_id_verdadeiro"))),
     ]
-    return replace(entrega_incremental(SISTEMA, versoes, inicio, fim, PARQUET), mapa_chaves=projecao.mapa_chaves())
+    entrega = entrega_incremental(SISTEMA, versoes, inicio, fim, PARQUET, por_minuto=contexto.tempo_real)
+    return replace(entrega, mapa_chaves=projecao.mapa_chaves())
 
 
 class _Projecao:

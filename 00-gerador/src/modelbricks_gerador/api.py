@@ -2,8 +2,10 @@
 
 - `gerar_carga_inicial(destino, ...)`: carga inicial de todos os sistemas na Bronze da série.
 - `avancar_tempo(destino, dias, ...)`: lotes dos dias seguintes ao relógio.
+- `tempo_real(destino, ritmo, ...)`: o dia seguinte ao relógio, com os sistemas de tempo real
+  (o *Núcleo*) entregues em arquivos de um minuto, liberados ao longo do tempo real.
 
-As duas devolvem um `Resultado` e imprimem uma mensagem curta em português.
+As três devolvem um `Resultado` e imprimem uma mensagem curta em português.
 """
 
 import time
@@ -18,6 +20,7 @@ from .chaves import COLUNAS_MAPA
 from .defeitos import COLUNAS_DEFEITOS, ESQUEMA
 from .destino import Destino
 from .relogio import Relogio, conferir_relogio, gravar_relogio, ler_relogio
+from .ritmo import Ritmo, liberar
 from .roteiro import Roteiro, carregar_roteiro
 from .sistemas import PROJECOES, Contexto, Entrega
 
@@ -26,6 +29,13 @@ if TYPE_CHECKING:
 
 TABELA_MAPA_CHAVES = "mapa_chaves"  # gabarito: chave verdadeira → chave em cada sistema
 TABELA_DEFEITOS = "defeitos"  # gabarito: cada defeito injetado nos dados da landing
+SISTEMAS_TEMPO_REAL = ("nucleo",)  # sistemas que o `tempo_real` entrega ao longo do dia
+
+
+class EntregaDivergente(RuntimeError):
+    """A landing já tem, no dia, arquivos que esta entrega não produz: o dia começou a ser
+    entregue pelo outro job (`avancar_tempo` em lote diário ou `tempo_real` em arquivos de um
+    minuto) e caiu antes do fim. Misturar os dois duplicaria as linhas na Bronze."""
 
 
 @dataclass(frozen=True)
@@ -81,7 +91,7 @@ def gerar_carga_inicial(
         )
 
     contexto = Contexto(_sessao(spark, roteiro), roteiro, roteiro.carga, float(escala), carga_inicial=True)
-    entregas, arquivos = _projetar(contexto, roteiro.datas.inicio, ate, destino)
+    entregas, arquivos, _ = _projetar(contexto, roteiro.datas.inicio, ate, destino)
     t0 = time.monotonic()
     for tabela in contexto.mundo:
         destino.gravar_gabarito(tabela, contexto.mundo.ordenado(tabela))
@@ -114,21 +124,13 @@ def avancar_tempo(
     roteiro = _roteiro(roteiro)
     if dias < 1:
         raise ValueError(f"dias deve ser pelo menos 1 (recebido {dias}).")
-    relogio = ler_relogio(destino)
-    if relogio is None:
-        raise RuntimeError("O destino não tem relógio. Rode gerar_carga_inicial antes de avancar_tempo.")
-    conferir_relogio(relogio, roteiro.versao)
+    relogio = _relogio_para_avancar(destino, roteiro, "avancar_tempo")
 
     inicio = relogio.data_simulada + timedelta(days=1)
     fim = relogio.data_simulada + timedelta(days=dias)
     contexto = Contexto(_sessao(spark, roteiro), roteiro, roteiro.carga, relogio.escala, carga_inicial=False)
-    entregas, arquivos = _projetar(contexto, inicio, fim, destino)
-    _gravar_mapa_chaves(entregas, destino)
-    # Uma tentativa anterior pode ter acrescentado os defeitos deste intervalo e caído antes do
-    # relógio: apaga as linhas do intervalo para a nova tentativa não duplicá-las.
-    destino.apagar_do_gabarito(TABELA_DEFEITOS, "data_entrega", inicio)
-    _gravar_defeitos(contexto, entregas, destino, acrescentar=True)
-    gravar_relogio(destino, Relogio(fim, relogio.escala, roteiro.versao))
+    entregas, arquivos, _ = _projetar(contexto, inicio, fim, destino, conferir=SISTEMAS_TEMPO_REAL)
+    _fechar_avanco(contexto, entregas, destino, inicio, Relogio(fim, relogio.escala, roteiro.versao))
     return _concluir(
         Resultado(
             fim, True, arquivos,
@@ -137,15 +139,92 @@ def avancar_tempo(
     )
 
 
-def _projetar(contexto: Contexto, inicio: date, fim: date, destino: Destino) -> tuple[list[Entrega], int]:
+def tempo_real(
+    destino: Destino,
+    ritmo: Ritmo | None = None,
+    *,
+    sistemas: tuple[str, ...] = SISTEMAS_TEMPO_REAL,
+    spark: "SparkSession | None" = None,
+    roteiro: Roteiro | str | Path | None = None,
+    dormir=time.sleep,
+    cronometro=time.monotonic,
+) -> Resultado:
+    """Avança o relógio em um dia, como `avancar_tempo(destino, 1)`, mas entrega os `sistemas`
+    de tempo real (o *Núcleo*) ao longo do tempo real.
+
+    Os demais sistemas da carga são gerados e gravados de uma vez, no início, como no
+    `avancar_tempo`. Os de tempo real são gerados em arquivos de um minuto (mesmas linhas do
+    lote diário, outra divisão) e liberados no `ritmo` (padrão: 10 minutos simulados por minuto
+    real, das 8h às 18h simuladas). O relógio e o gabarito só são gravados no fim.
+
+    Se a chamada cair no meio, basta repeti-la: o que já estava na landing é regravado com os
+    mesmos bytes e a entrega continua do primeiro arquivo que faltava. Levanta
+    `EntregaDivergente` se o dia começou a ser entregue pelo `avancar_tempo`.
+    `dormir` e `cronometro` existem para os testes.
+    """
+    roteiro = _roteiro(roteiro)
+    ritmo = ritmo or Ritmo()
+    relogio = _relogio_para_avancar(destino, roteiro, "tempo_real")
+
+    dia = relogio.data_simulada + timedelta(days=1)
+    contexto = Contexto(
+        _sessao(spark, roteiro), roteiro, roteiro.carga, relogio.escala, carga_inicial=False, tempo_real=True,
+    )
+    entregas, arquivos, retidos = _projetar(contexto, dia, dia, destino, conferir=sistemas, reter=sistemas)
+    ja_entregues = {c for lotes in retidos.values() for c in _existentes(destino, lotes)}
+    liberar(
+        destino, dia, [lote for lotes in retidos.values() for lote in lotes], ritmo, ja_entregues,
+        dormir=dormir, cronometro=cronometro,
+    )
+    _fechar_avanco(contexto, entregas, destino, dia, Relogio(dia, relogio.escala, roteiro.versao))
+    return _concluir(
+        Resultado(
+            dia, True, arquivos,
+            f"1 dia gerado em tempo real ({arquivos} arquivos novos, {sum(map(len, retidos.values()))} "
+            f"deles de {', '.join(sorted(retidos))} ao longo do dia); relógio em {dia:%d/%m/%Y}.",
+        )
+    )
+
+
+def _relogio_para_avancar(destino: Destino, roteiro: Roteiro, job: str) -> Relogio:
+    relogio = ler_relogio(destino)
+    if relogio is None:
+        raise RuntimeError(f"O destino não tem relógio. Rode gerar_carga_inicial antes de {job}.")
+    conferir_relogio(relogio, roteiro.versao)
+    return relogio
+
+
+def _fechar_avanco(
+    contexto: Contexto, entregas: list[Entrega], destino: Destino, inicio: date, relogio: Relogio
+) -> None:
+    """Gabarito do intervalo e, por último, o relógio (o avanço só conta quando tudo foi gravado)."""
+    _gravar_mapa_chaves(entregas, destino)
+    # Uma tentativa anterior pode ter acrescentado os defeitos deste intervalo e caído antes do
+    # relógio: apaga as linhas do intervalo para a nova tentativa não duplicá-las.
+    destino.apagar_do_gabarito(TABELA_DEFEITOS, "data_entrega", inicio)
+    _gravar_defeitos(contexto, entregas, destino, acrescentar=True)
+    gravar_relogio(destino, relogio)
+
+
+def _projetar(
+    contexto: Contexto,
+    inicio: date,
+    fim: date,
+    destino: Destino,
+    *,
+    conferir: tuple[str, ...] = (),
+    reter: tuple[str, ...] = (),
+) -> tuple[list[Entrega], int, dict[str, list]]:
     """Projeta cada sistema da carga no intervalo e grava os lotes na landing.
 
     A gravação de um sistema roda numa thread enquanto o Spark gera o seguinte (a geração e o
     upload levam, cada um, metade do tempo do setup). No máximo uma gravação fica pendente,
     então a memória guarda os arquivos de no máximo dois sistemas. Devolve as entregas sem os
-    bytes dos lotes (já gravados) e o número de arquivos gravados.
+    bytes dos lotes (já gravados), o número de arquivos e os lotes dos sistemas em `reter`, que
+    não são gravados aqui (o `tempo_real` os libera depois). Os sistemas em `conferir` passam
+    antes por `_conferir_dia`.
     """
-    entregas, arquivos = [], 0
+    entregas, arquivos, retidos = [], 0, {}
     with ThreadPoolExecutor(max_workers=1) as gravador:
         pendente = None
         for sistema in contexto.carga.sistemas:
@@ -156,14 +235,41 @@ def _projetar(contexto: Contexto, inicio: date, fim: date, destino: Destino) -> 
             t0 = time.monotonic()
             entrega = projetar(contexto, inicio, fim)
             geracao = time.monotonic() - t0
+            if sistema in conferir:
+                _conferir_dia(destino, sistema, inicio, entrega.lotes)
+            arquivos += len(entrega.lotes)
+            entregas.append(replace(entrega, lotes=[]))
+            if sistema in reter:
+                retidos[sistema] = entrega.lotes
+                print(f"  {sistema}: {len(entrega.lotes)} arquivos para o tempo real (geração {geracao:.0f} s)")
+                continue
             if pendente is not None:
                 pendente.result()  # propaga a primeira exceção (ex.: ArquivoJaExiste)
             pendente = gravador.submit(_gravar_lotes, destino, sistema, entrega.lotes, geracao)
-            arquivos += len(entrega.lotes)
-            entregas.append(replace(entrega, lotes=[]))
         if pendente is not None:
             pendente.result()
-    return entregas, arquivos
+    return entregas, arquivos, retidos
+
+
+def _existentes(destino: Destino, lotes: list) -> set[str]:
+    """Caminhos já gravados nas pastas (sistema, entidade, dia) dos `lotes`."""
+    pastas = {lote.arquivo.caminho.rsplit("/", 1)[0] for lote in lotes}
+    return {c for pasta in sorted(pastas) for c in destino.listar(pasta)}
+
+
+def _conferir_dia(destino: Destino, sistema: str, dia: date, lotes: list) -> None:
+    """Levanta `EntregaDivergente` se a landing já tem, no primeiro dia do intervalo, arquivos
+    do sistema que esta entrega não produz (o outro job começou o dia e caiu). Só o primeiro dia
+    pode estar pela metade: o relógio para no último dia completo."""
+    do_dia = [lote for lote in lotes if lote.data_simulada == dia]
+    planejados = {lote.arquivo.caminho for lote in do_dia}
+    sobra = sorted(_existentes(destino, do_dia) - planejados)
+    if sobra:
+        raise EntregaDivergente(
+            f"A landing já tem {len(sobra)} arquivo(s) de {sistema} em {dia:%d/%m/%Y} que esta entrega "
+            f"não produz (por exemplo, {sobra[0]}). O dia começou a ser entregue pelo outro job "
+            "(avancar_tempo ou tempo_real) e não terminou: rode de novo aquele job para concluí-lo."
+        )
 
 
 def _gravar_lotes(destino: Destino, sistema: str, lotes: list, geracao: float) -> None:
@@ -218,4 +324,4 @@ def _concluir(resultado: Resultado) -> Resultado:
     return resultado
 
 
-__all__ = ["Resultado", "avancar_tempo", "gerar_carga_inicial"]
+__all__ = ["SISTEMAS_TEMPO_REAL", "EntregaDivergente", "Resultado", "avancar_tempo", "gerar_carga_inicial", "tempo_real"]

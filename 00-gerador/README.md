@@ -2,7 +2,7 @@
 
 Este pacote gera os dados sintéticos usados em todos os artigos da série. O Grupo ModelBricks é uma holding **fictícia**, com empresas de transporte de passageiros (ModelBricks Viação), de cargas (ModelBricks Cargas), uma concessionária de ônibus e caminhões (ModelBricks Veículos) e uma corretora de seguros (ModelBricks Seguros). Cada empresa tem seus próprios sistemas, e cada sistema entrega arquivos com formato, chaves e defeitos próprios, como acontece numa empresa de verdade.
 
-A série constrói **um único lakehouse**, com a arquitetura medalhão, em ordem: o artigo 00 prepara o projeto e constrói a **landing zone**, o artigo 01 monta a Bronze a partir dela, com todos os sistemas, os artigos 02 a 06 constroem a Silver a partir da Bronze, e os artigos 07 a 10 constroem a Gold a partir da Silver. Esta pasta é o conteúdo prático do artigo 00: os dados são gerados uma vez só, para a série inteira, pelo job `00_setup`, que constrói a landing zone. O job `avancar_tempo` gera os dias seguintes. Os dois são instalados pelo `databricks bundle deploy` na raiz do repositório. Este documento explica **como gerar os dados** e **de onde vêm** os arquivos que você vai encontrar na landing.
+A série constrói **um único lakehouse**, com a arquitetura medalhão, em ordem: o artigo 00 prepara o projeto e constrói a **landing zone**, o artigo 01 monta a Bronze a partir dela, com todos os sistemas, os artigos 02 a 06 constroem a Silver a partir da Bronze, e os artigos 07 a 10 constroem a Gold a partir da Silver. Esta pasta é o conteúdo prático do artigo 00: os dados são gerados uma vez só, para a série inteira, pelo job `00_setup`, que constrói a landing zone. O job `avancar_tempo` gera os dias seguintes, e o `tempo_real` gera um dia com o *Núcleo* chegando minuto a minuto (artigo 04). Os três são instalados pelo `databricks bundle deploy` na raiz do repositório. Este documento explica **como gerar os dados** e **de onde vêm** os arquivos que você vai encontrar na landing.
 
 ## Como gerar os dados
 
@@ -30,7 +30,7 @@ Na raiz do repositório (a pasta que contém o `databricks.yml`, não a `00-gera
 databricks bundle deploy -p <seu-perfil>
 ```
 
-O deploy constrói o gerador, envia o wheel ao workspace e cria os jobs `00_setup` e `avancar_tempo`, além dos recursos de cada artigo. Rode-o de novo sempre que atualizar o repositório.
+O deploy constrói o gerador, envia o wheel ao workspace e cria os jobs `00_setup`, `avancar_tempo` e `tempo_real`, além dos recursos de cada artigo. Rode-o de novo sempre que atualizar o repositório.
 
 ### 4. Construir a landing zone (uma vez, antes do artigo 01)
 
@@ -63,7 +63,32 @@ databricks bundle run avancar_tempo -p <seu-perfil> --params dias=1
 
 O job gera os lotes de todos os sistemas e só grava arquivos novos na landing. Em seguida, rode os pipelines dos artigos que você já construiu, na ordem da série, para que cada camada receba os lotes novos.
 
-### 6. Conferir e limpar
+### 6. Entregar um dia em tempo real (artigo 04)
+
+O `tempo_real` avança o relógio em **um** dia, como o `avancar_tempo` com `dias=1`, mas o *Núcleo* chega ao longo do tempo real, em arquivos de um minuto simulado, em vez de um arquivo por dia:
+
+```bash
+databricks bundle run tempo_real -p <seu-perfil>
+```
+
+- Os demais sistemas chegam de uma vez, no início, como no `avancar_tempo`.
+- O dia simulado é comprimido: `velocidade` minutos simulados passam a cada minuto real, só na faixa de `hora_inicio` a `hora_fim`. O que fica disponível antes da faixa sai no início; o que fica disponível depois dela sai junto, no fim.
+- Cada arquivo do *Núcleo* leva a hora da janela no nome (`titulos_pagar_20260113_0947.parquet`) e chega no fim dela. As linhas são as mesmas que o `avancar_tempo` entregaria no lote diário: só a divisão em arquivos muda.
+- O relógio só avança quando o dia termina. Enquanto o job roda, rode o pipeline da Bronze (artigo 01) e, em seguida, o do artigo 04, quantas vezes quiser, para ver o estado atual mudar.
+
+| Parâmetro | Padrão | Efeito |
+|---|---|---|
+| `velocidade` | `10` | minutos simulados por minuto real; com `10`, o expediente das 8h às 18h dura 1 hora real |
+| `hora_inicio` | `8` | hora simulada em que o ritmo real começa |
+| `hora_fim` | `18` | hora simulada em que o ritmo real termina (até `24`) |
+
+```bash
+databricks bundle run tempo_real -p <seu-perfil> --params velocidade=20,hora_inicio=8,hora_fim=12
+```
+
+O job ocupa compute serverless enquanto espera os minutos passarem, então uma faixa curta poupa a cota diária do Free Edition. Se ele cair no meio, rode o `tempo_real` de novo: ele grava de uma vez o que já tinha entregado e continua de onde parou. Um dia começado por um job não pode ser terminado pelo outro (as linhas do *Núcleo* chegariam em dobro na Bronze): o `avancar_tempo` e o `tempo_real` param com um erro que diz qual job rodar de novo.
+
+### 7. Conferir e limpar
 
 Para conferir o que o setup gerou (antes de rodar os pipelines), abra o Catalog Explorer no workspace ou rode, a partir de `00-gerador/`:
 
@@ -146,7 +171,7 @@ Cada artigo usa uma parte desses sistemas, mas todos leem a mesma Bronze: o READ
 
 A história do grupo começa em `datas.inicio` e a carga inicial vai até `datas.carga_inicial` (as duas no roteiro). O `00_setup` grava todos os lotes desse período de uma vez e acerta o relógio da série na data da carga inicial.
 
-Depois disso, o job `avancar_tempo` gera os lotes dos dias seguintes ao relógio, de todos os sistemas, e avança o relógio. O ciclo do leitor é **avançar o tempo → rodar os pipelines, na ordem da série → observar o que mudou**.
+Depois disso, o job `avancar_tempo` gera os lotes dos dias seguintes ao relógio, de todos os sistemas, e avança o relógio. O ciclo do leitor é **avançar o tempo → rodar os pipelines, na ordem da série → observar o que mudou**. O `tempo_real` avança um dia do mesmo jeito, mas entrega o *Núcleo* aos poucos, ao longo do tempo real (veja "Entregar um dia em tempo real", acima).
 
 - O relógio fica no Volume `relogio` do schema `_controle` do catálogo Bronze: cada avanço grava um arquivo novo, e o relógio atual é o de maior data.
 - O avanço só cria arquivos novos; nenhum arquivo já entregue muda.
@@ -228,7 +253,7 @@ O pacote é Python 3.12 e usa o [`uv`](https://docs.astral.sh/uv/). O `databrick
 
 | Módulo | Papel |
 |---|---|
-| `api.py` | a API pública: `gerar_carga_inicial` e `avancar_tempo` |
+| `api.py` | a API pública: `gerar_carga_inicial`, `avancar_tempo` e `tempo_real` |
 | `cli.py` | os pontos de entrada dos jobs |
 | `roteiro.py` e `roteiro.yaml` | o roteiro e a sua validação |
 | `mundo.py` | o mundo verdadeiro |
@@ -239,6 +264,7 @@ O pacote é Python 3.12 e usa o [`uv`](https://docs.astral.sh/uv/). O `databrick
 | `catalogos.py` | o nome dos catálogos (camada + ambiente), validado |
 | `destino.py`, `destino_uc.py` | onde gravar: diretório local (testes) ou Unity Catalog (jobs) |
 | `relogio.py` | o relógio simulado |
+| `ritmo.py` | a liberação dos arquivos do `tempo_real` ao longo do tempo real |
 
 Os testes chamam a API pública com um destino em diretório local e inspecionam os arquivos gravados. O Spark roda no seu workspace via Databricks Connect serverless, então os testes consomem a cota do workspace. Para gastar pouco:
 

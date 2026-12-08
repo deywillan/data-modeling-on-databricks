@@ -1,0 +1,39 @@
+# Job tempo_real: avança o relógio simulado em um dia, como o avancar_tempo, mas entrega o Núcleo (ERP) ao longo do
+# tempo real, em arquivos de um minuto simulado. Os demais sistemas chegam de uma vez, no início. Usado no artigo 04
+# (ODS): enquanto o job roda, rode o 01_bronze e o 04_ods, um depois do outro, para ver o estado atual mudar.
+#
+#   databricks bundle run tempo_real -p <seu-perfil>
+#   databricks bundle run tempo_real -p <seu-perfil> --params velocidade=20,hora_inicio=8,hora_fim=12
+#
+# velocidade: minutos simulados por minuto real (padrão 10: o expediente das 8h às 18h simuladas dura 1 hora real).
+# hora_inicio e hora_fim: a faixa do dia tocada em ritmo real; o que fica disponível fora dela sai no início ou no fim.
+
+resources:
+  jobs:
+    tempo_real:
+      name: tempo_real
+      parameters:
+        - name: velocidade
+          default: "10"
+        - name: hora_inicio
+          default: "8"
+        - name: hora_fim
+          default: "18"
+      tasks:
+        - task_key: tempo_real
+          environment_key: gerador
+          python_wheel_task:
+            package_name: modelbricks_gerador
+            entry_point: tempo_real
+            parameters:
+              - "--velocidade={{job.parameters.velocidade}}"
+              - "--hora-inicio={{job.parameters.hora_inicio}}"
+              - "--hora-fim={{job.parameters.hora_fim}}"
+              - "--ambiente=${var.ambiente}"
+      # Sem cluster declarado: o job roda em compute serverless (o único do Free Edition).
+      environments:
+        - environment_key: gerador
+          spec:
+            environment_version: "6"
+            dependencies:
+              - ../dist/*.whl

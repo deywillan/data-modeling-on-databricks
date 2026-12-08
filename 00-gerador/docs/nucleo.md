@@ -7,9 +7,10 @@ ERP do Grupo ModelBricks: financeiro, faturamento, fornecedores, colaboradores e
 | Schema na Bronze | `nucleo` |
 | Formato | Parquet (tipos físicos preservados) |
 | Arquivos | um por entidade e dia com mudanças: `nucleo/<entidade>/<AAAA-MM-DD>/<entidade>_<AAAAMMDD>_0001.parquet` |
+| Arquivos no `tempo_real` | um por entidade e minuto com mudanças, com a hora no nome: `nucleo/<entidade>/<AAAA-MM-DD>/<entidade>_<AAAAMMDD>_<HHMM>.parquet`, liberados ao longo do tempo real (mesmas linhas do lote diário) |
 | Entidades | `colaboradores`, `fornecedores`, `titulos_pagar`, `notas_fiscais`, `ativos` |
 | Volume (escala 1) | 1.500 colaboradores, cerca de 300 fornecedores, 24 mil títulos a pagar e 3 mil notas fiscais em 2024 e 2025 |
-| Artigos | 01, 02, 03 e 10 |
+| Artigos | 01, 02, 03, 04 e 10 |
 
 ## Diagrama ER
 
